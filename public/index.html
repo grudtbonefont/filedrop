@@ -68,7 +68,7 @@
     .drop {
       border: 2px dashed #334155;
       border-radius: 14px;
-      padding: 28px 16px;
+      padding: 24px 16px;
       text-align: center;
       transition: border-color .15s, background .15s;
       cursor: pointer;
@@ -76,6 +76,12 @@
     }
     .drop.drag { border-color: var(--accent); background: #0c4a6e33; }
     .drop p { margin: 8px 0 0; color: var(--muted); font-size: 0.9rem; }
+    .pick-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 8px;
+      margin-top: 12px;
+    }
     .btn {
       display: inline-flex;
       align-items: center;
@@ -91,11 +97,12 @@
       margin-top: 12px;
       touch-action: manipulation;
     }
+    .btn-sm { margin-top: 0; padding: 10px 8px; font-size: 0.85rem; }
     .btn-primary { background: var(--accent); color: #082f49; }
     .btn-primary:disabled { opacity: .5; cursor: not-allowed; }
     .btn-secondary { background: #1e293b; color: var(--text); border: 1px solid var(--border); }
     .btn-ok { background: var(--accent2); color: #052e16; }
-    input[type="text"], input[type="file"] {
+    input[type="text"] {
       width: 100%;
       font-size: 1.15rem;
       padding: 14px;
@@ -107,13 +114,52 @@
       text-transform: uppercase;
       text-align: center;
     }
-    .file-list { list-style: none; padding: 0; margin: 12px 0 0; }
-    .file-list li {
-      display: flex; justify-content: space-between; gap: 10px;
-      padding: 10px 0; border-bottom: 1px solid var(--border);
-      font-size: 0.92rem;
+    .file-list {
+      list-style: none;
+      padding: 0;
+      margin: 12px 0 0;
+      max-height: 360px;
+      overflow: auto;
+      -webkit-overflow-scrolling: touch;
     }
-    .file-list li span:last-child { color: var(--muted); white-space: nowrap; }
+    .file-list li {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.9rem;
+    }
+    .thumb {
+      width: 44px;
+      height: 44px;
+      border-radius: 8px;
+      object-fit: cover;
+      background: #0f172a;
+      flex-shrink: 0;
+      border: 1px solid var(--border);
+    }
+    .thumb.icon {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--muted);
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .file-meta { flex: 1; min-width: 0; }
+    .file-meta .name {
+      display: block;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-meta .name a { color: var(--accent); text-decoration: none; }
+    .file-meta .subline { color: var(--muted); font-size: 0.78rem; }
+    .st-ok { color: var(--accent2); }
+    .st-err { color: var(--danger); }
+    .st-run { color: var(--accent); }
     .code-big {
       font-size: 2.4rem;
       font-weight: 800;
@@ -134,14 +180,16 @@
     .qr { display: block; margin: 14px auto; width: min(240px, 70vw); border-radius: 12px; background: #fff; padding: 8px; }
     .muted { color: var(--muted); font-size: 0.85rem; text-align: center; }
     .err { color: var(--danger); margin-top: 10px; text-align: center; }
-    .ok { color: var(--accent2); margin-top: 10px; text-align: center; }
     .hidden { display: none !important; }
     .row { display: flex; gap: 8px; }
     .row .btn { flex: 1; }
+    .prog-wrap { margin-top: 12px; }
     progress {
-      width: 100%; height: 10px; margin-top: 12px;
+      width: 100%;
+      height: 10px;
       accent-color: var(--accent);
     }
+    .prog-label { color: var(--muted); font-size: 0.8rem; margin-top: 4px; text-align: center; }
     footer { text-align: center; color: var(--muted); font-size: 0.8rem; margin-top: 18px; }
   </style>
 </head>
@@ -158,14 +206,26 @@
     </div>
 
     <section id="panelUp">
-      <div class="card">
+      <div class="card" id="upCard">
         <div class="drop" id="drop">
-          <strong>Перетащите файлы сюда</strong>
-          <p>или нажмите, чтобы выбрать</p>
-          <input type="file" id="fileInput" multiple class="hidden" />
+          <strong>Перетащите файлы или папку</strong>
+          <p>можно сразу много фото</p>
         </div>
+        <div class="pick-row">
+          <button class="btn btn-secondary btn-sm" type="button" id="btnFiles">Файлы</button>
+          <button class="btn btn-secondary btn-sm" type="button" id="btnPhotos">Фото</button>
+          <button class="btn btn-secondary btn-sm" type="button" id="btnFolder">Папка</button>
+        </div>
+        <input type="file" id="fileInput" class="hidden" multiple />
+        <input type="file" id="photoInput" class="hidden" multiple accept="image/*,video/*" />
+        <input type="file" id="folderInput" class="hidden" webkitdirectory directory multiple />
         <ul class="file-list" id="selected"></ul>
-        <progress id="progress" value="0" max="100" class="hidden"></progress>
+        <div class="prog-wrap hidden" id="progWrap">
+          <progress id="progFile" value="0" max="100"></progress>
+          <p class="prog-label" id="progFileLbl"></p>
+          <progress id="progAll" value="0" max="100"></progress>
+          <p class="prog-label" id="progAllLbl"></p>
+        </div>
         <button class="btn btn-primary" id="btnUpload" disabled>Загрузить</button>
         <p class="muted" id="limits"></p>
         <p class="err hidden" id="upErr"></p>
@@ -195,6 +255,7 @@
       </div>
       <div class="card hidden" id="downResult">
         <p class="muted" id="downMeta"></p>
+        <a class="btn btn-ok" id="btnZip" href="#">Скачать всё (ZIP)</a>
         <ul class="file-list" id="downFiles"></ul>
       </div>
     </section>
@@ -204,13 +265,15 @@
 
   <script>
     const $ = (id) => document.getElementById(id);
-    let config = { maxMb: 200, ttlHours: 24 };
+    let config = { maxMb: 1024, maxFiles: 500, maxChunk: 8 * 1024 * 1024, ttlHours: 24 };
     let picked = [];
+    let uploading = false;
 
     function fmtSize(n) {
       if (n < 1024) return n + ' Б';
       if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' КБ';
-      return (n / (1024 * 1024)).toFixed(1) + ' МБ';
+      if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' МБ';
+      return (n / (1024 * 1024 * 1024)).toFixed(2) + ' ГБ';
     }
 
     function fmtWhen(ts) {
@@ -221,55 +284,163 @@
       }
     }
 
+    function extLabel(name) {
+      const e = (name.split('.').pop() || '').slice(0, 4);
+      return e || 'файл';
+    }
+
+    function isImageFile(file) {
+      if (file.type && file.type.startsWith('image/')) return true;
+      return /\.(jpe?g|png|gif|webp|bmp|avif|svg)$/i.test(file.name || '');
+    }
+
     async function loadConfig() {
       try {
         const r = await fetch('/api/config');
-        config = await r.json();
+        config = Object.assign(config, await r.json());
       } catch {}
-      $('limits').textContent = `До ${config.maxMb} МБ · хранение ${config.ttlHours} ч`;
+      $('limits').textContent = `До ${config.maxFiles} файлов · ${config.maxMb} МБ · хранение ${config.ttlHours} ч`;
       $('footerNote').textContent =
-        `Файлы удаляются через ${config.ttlHours} ч. Лимит ${config.maxMb} МБ. На бесплатном хостинге сервис может «засыпать», а файлы пропасть после перезапуска.`;
+        `Файлы удаляются через ${config.ttlHours} ч. Лимит ${config.maxFiles} файлов и ${config.maxMb} МБ. На бесплатном хостинге сервис может «засыпать», а файлы пропасть после перезапуска.`;
+    }
+
+    function revokeAll() {
+      picked.forEach((p) => { if (p.preview) URL.revokeObjectURL(p.preview); });
     }
 
     function renderSelected() {
       const ul = $('selected');
       ul.innerHTML = '';
-      picked.forEach((f, i) => {
+      const show = picked.slice(0, 80);
+      show.forEach((p) => {
         const li = document.createElement('li');
-        li.innerHTML = `<span>${f.name}</span><span>${fmtSize(f.size)}</span>`;
+        if (p.preview) {
+          const img = document.createElement('img');
+          img.className = 'thumb';
+          img.alt = '';
+          img.src = p.preview;
+          li.appendChild(img);
+        } else {
+          const ic = document.createElement('div');
+          ic.className = 'thumb icon';
+          ic.textContent = extLabel(p.rel);
+          li.appendChild(ic);
+        }
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+        const name = document.createElement('span');
+        name.className = 'name';
+        name.textContent = p.rel;
+        const sub = document.createElement('span');
+        sub.className = 'subline';
+        const st = p.status === 'ok' ? ' · готово' : p.status === 'err' ? ' · ошибка' : p.status === 'run' ? ' · загрузка' : '';
+        sub.innerHTML = fmtSize(p.file.size) + (p.status === 'ok' ? ' <span class="st-ok">· готово</span>' : p.status === 'err' ? ' <span class="st-err">· ошибка</span>' : p.status === 'run' ? ' <span class="st-run">· загрузка</span>' : '');
+        meta.appendChild(name);
+        meta.appendChild(sub);
+        li.appendChild(meta);
         ul.appendChild(li);
       });
-      $('btnUpload').disabled = !picked.length;
+      if (picked.length > 80) {
+        const li = document.createElement('li');
+        li.innerHTML = `<div class="file-meta"><span class="subline">… и ещё ${picked.length - 80} файлов</span></div>`;
+        ul.appendChild(li);
+      }
+      const total = picked.reduce((s, p) => s + p.file.size, 0);
+      $('limits').textContent =
+        `Выбрано: ${picked.length} · ${fmtSize(total)} · лимит ${config.maxFiles} файлов и ${config.maxMb} МБ`;
+      $('btnUpload').disabled = !picked.length || uploading;
     }
 
-    function setFiles(fileList) {
-      picked = Array.from(fileList || []);
-      const over = picked.find((f) => f.size > config.maxMb * 1024 * 1024);
-      if (over) {
-        $('upErr').textContent = `«${over.name}» больше лимита ${config.maxMb} МБ`;
+    function addFiles(fileList, fromFolder) {
+      const incoming = Array.from(fileList || []);
+      if (!incoming.length) return;
+      const existing = new Set(picked.map((p) => p.rel + ':' + p.file.size));
+      const next = [];
+      for (const f of incoming) {
+        if (f.name === '.' || f.name === '.DS_Store' || f.name === 'Thumbs.db') continue;
+        const rel = (fromFolder && f.webkitRelativePath) ? f.webkitRelativePath : (f.relativePath || f.name);
+        const key = rel + ':' + f.size;
+        if (existing.has(key)) continue;
+        existing.add(key);
+        const item = { file: f, rel, status: '', preview: '' };
+        if (isImageFile(f) && f.size < 30 * 1024 * 1024) {
+          try { item.preview = URL.createObjectURL(f); } catch {}
+        }
+        next.push(item);
+      }
+      picked = picked.concat(next);
+      const total = picked.reduce((s, p) => s + p.file.size, 0);
+      if (picked.length > config.maxFiles) {
+        $('upErr').textContent = `Слишком много файлов (лимит ${config.maxFiles})`;
         $('upErr').classList.remove('hidden');
-        picked = [];
+        const keep = picked.slice(0, config.maxFiles);
+        picked.slice(config.maxFiles).forEach((p) => { if (p.preview) URL.revokeObjectURL(p.preview); });
+        picked = keep;
+      } else if (total > config.maxMb * 1024 * 1024) {
+        $('upErr').textContent = `Суммарный размер больше лимита ${config.maxMb} МБ`;
+        $('upErr').classList.remove('hidden');
       } else {
         $('upErr').classList.add('hidden');
       }
       renderSelected();
     }
 
+    function readEntry(entry, prefix) {
+      return new Promise((resolve, reject) => {
+        if (entry.isFile) {
+          entry.file((file) => {
+            const rel = (prefix + file.name).replace(/^\//, '');
+            try { Object.defineProperty(file, 'relativePath', { value: rel }); } catch { file.relativePath = rel; }
+            resolve([file]);
+          }, reject);
+        } else if (entry.isDirectory) {
+          const reader = entry.createReader();
+          const all = [];
+          const readBatch = () => {
+            reader.readEntries(async (batch) => {
+              if (!batch.length) return resolve(all);
+              for (const e of batch) {
+                const part = await readEntry(e, prefix + entry.name + '/');
+                all.push(...part);
+              }
+              readBatch();
+            }, reject);
+          };
+          readBatch();
+        } else resolve([]);
+      });
+    }
+
     $('drop').addEventListener('click', () => $('fileInput').click());
-    $('fileInput').addEventListener('change', (e) => setFiles(e.target.files));
+    $('btnFiles').addEventListener('click', (e) => { e.stopPropagation(); $('fileInput').click(); });
+    $('btnPhotos').addEventListener('click', (e) => { e.stopPropagation(); $('photoInput').click(); });
+    $('btnFolder').addEventListener('click', (e) => { e.stopPropagation(); $('folderInput').click(); });
+    $('fileInput').addEventListener('change', (e) => { addFiles(e.target.files, false); e.target.value = ''; });
+    $('photoInput').addEventListener('change', (e) => { addFiles(e.target.files, false); e.target.value = ''; });
+    $('folderInput').addEventListener('change', (e) => { addFiles(e.target.files, true); e.target.value = ''; });
+
     ['dragenter', 'dragover'].forEach((ev) => {
-      $('drop').addEventListener(ev, (e) => {
-        e.preventDefault();
-        $('drop').classList.add('drag');
-      });
+      $('drop').addEventListener(ev, (e) => { e.preventDefault(); $('drop').classList.add('drag'); });
     });
-    ['dragleave', 'drop'].forEach((ev) => {
-      $('drop').addEventListener(ev, (e) => {
-        e.preventDefault();
-        $('drop').classList.remove('drag');
-      });
+    ['dragleave'].forEach((ev) => {
+      $('drop').addEventListener(ev, (e) => { e.preventDefault(); $('drop').classList.remove('drag'); });
     });
-    $('drop').addEventListener('drop', (e) => setFiles(e.dataTransfer.files));
+    $('drop').addEventListener('drop', async (e) => {
+      e.preventDefault();
+      $('drop').classList.remove('drag');
+      const items = e.dataTransfer && e.dataTransfer.items;
+      if (items && items.length && items[0].webkitGetAsEntry) {
+        const files = [];
+        for (const it of items) {
+          const entry = it.webkitGetAsEntry && it.webkitGetAsEntry();
+          if (entry) files.push(...await readEntry(entry, ''));
+          else if (it.getAsFile) files.push(it.getAsFile());
+        }
+        addFiles(files.filter(Boolean), false);
+      } else {
+        addFiles(e.dataTransfer.files, false);
+      }
+    });
 
     $('tabUp').onclick = () => {
       $('tabUp').classList.add('active');
@@ -284,62 +455,182 @@
       $('panelUp').classList.add('hidden');
     };
 
-    $('btnUpload').onclick = () => {
-      if (!picked.length) return;
-      const fd = new FormData();
-      picked.forEach((f) => fd.append('files', f));
-      $('upErr').classList.add('hidden');
-      $('btnUpload').disabled = true;
-      $('progress').classList.remove('hidden');
-      $('progress').value = 0;
+    function xhrPost(url, formData, onProgress) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url);
+        xhr.onload = () => {
+          let data = {};
+          try { data = JSON.parse(xhr.responseText); } catch {}
+          if (xhr.status >= 400) {
+            const err = new Error(data.error || 'Ошибка загрузки');
+            err.status = xhr.status;
+            return reject(err);
+          }
+          resolve(data);
+        };
+        xhr.onerror = () => reject(new Error('Сеть недоступна'));
+        xhr.onabort = () => reject(new Error('Загрузка прервана'));
+        if (xhr.upload && onProgress) xhr.upload.onprogress = onProgress;
+        xhr.send(formData);
+      });
+    }
 
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/upload');
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable) $('progress').value = Math.round((e.loaded / e.total) * 100);
-      };
-      xhr.onload = () => {
-        $('progress').classList.add('hidden');
-        let data;
-        try { data = JSON.parse(xhr.responseText); } catch { data = {}; }
-        if (xhr.status >= 400) {
-          $('upErr').textContent = data.error || 'Ошибка загрузки';
-          $('upErr').classList.remove('hidden');
-          $('btnUpload').disabled = false;
-          return;
+    async function sendChunk(code, file, rel, offset, size, uploadId, onProgress) {
+      const chunkSize = config.maxChunk || 8 * 1024 * 1024;
+      const blob = file.slice(offset, offset + chunkSize);
+      const fd = new FormData();
+      fd.append('name', rel);
+      fd.append('size', String(size));
+      fd.append('offset', String(offset));
+      if (uploadId) fd.append('uploadId', uploadId);
+      fd.append('chunk', blob, file.name || 'file');
+      return xhrPost('/api/file/' + encodeURIComponent(code), fd, onProgress);
+    }
+
+    async function uploadOne(code, item, onByte) {
+      const file = item.file;
+      const size = file.size;
+      let offset = 0;
+      let uploadId = '';
+      let lastErr;
+      item.status = 'run';
+      renderSelected();
+      while (offset < size || size === 0) {
+        let attempt = 0;
+        while (true) {
+          try {
+            const start = offset;
+            const data = await sendChunk(code, file, item.rel, offset, size, uploadId, (e) => {
+              if (!e.lengthComputable) return;
+              onByte(start + e.loaded, false);
+            });
+            uploadId = data.uploadId || uploadId;
+            offset = data.received;
+            onByte(offset, true);
+            if (data.complete || size === 0) {
+              item.status = 'ok';
+              return;
+            }
+            break;
+          } catch (err) {
+            lastErr = err;
+            attempt++;
+            if (attempt >= 3) {
+              item.status = 'err';
+              throw err;
+            }
+            await new Promise((r) => setTimeout(r, 600 * attempt));
+          }
         }
-        $('codeOut').textContent = data.code;
-        $('linkOut').textContent = data.link;
-        $('qrOut').src = data.qrDataUrl || '';
-        $('expiresOut').textContent = 'Действует до ' + fmtWhen(data.expiresAt) + ' (МСК)';
-        $('result').classList.remove('hidden');
-        $('drop').parentElement.classList.add('hidden');
-      };
-      xhr.onerror = () => {
-        $('progress').classList.add('hidden');
-        $('upErr').textContent = 'Сеть недоступна';
+        if (size === 0) break;
+      }
+      item.status = 'ok';
+    }
+
+    $('btnUpload').onclick = async () => {
+      if (!picked.length || uploading) return;
+      const total = picked.reduce((s, p) => s + p.file.size, 0);
+      if (picked.length > config.maxFiles) {
+        $('upErr').textContent = `Слишком много файлов (лимит ${config.maxFiles})`;
         $('upErr').classList.remove('hidden');
+        return;
+      }
+      if (total > config.maxMb * 1024 * 1024) {
+        $('upErr').textContent = `Суммарный размер больше лимита ${config.maxMb} МБ`;
+        $('upErr').classList.remove('hidden');
+        return;
+      }
+      $('upErr').classList.add('hidden');
+      uploading = true;
+      $('btnUpload').disabled = true;
+      $('progWrap').classList.remove('hidden');
+      $('progFile').value = 0;
+      $('progAll').value = 0;
+
+      let session;
+      try {
+        const r = await fetch('/api/session', { method: 'POST' });
+        session = await r.json();
+        if (!r.ok) throw new Error(session.error || 'Не удалось создать сессию');
+      } catch (err) {
+        $('upErr').textContent = err.message || 'Ошибка';
+        $('upErr').classList.remove('hidden');
+        uploading = false;
         $('btnUpload').disabled = false;
-      };
-      xhr.send(fd);
+        $('progWrap').classList.add('hidden');
+        return;
+      }
+
+      let doneBytes = 0;
+      const errors = [];
+      for (let i = 0; i < picked.length; i++) {
+        const item = picked[i];
+        $('progFileLbl').textContent = `Файл ${i + 1} из ${picked.length}: ${item.rel}`;
+        $('progFile').value = 0;
+        try {
+          await uploadOne(session.code, item, (current, committed) => {
+            const filePct = item.file.size ? Math.min(100, Math.round((current / item.file.size) * 100)) : 100;
+            $('progFile').value = filePct;
+            const overall = doneBytes + current;
+            const allPct = total ? Math.min(100, Math.round((overall / total) * 100)) : 100;
+            $('progAll').value = allPct;
+            $('progAllLbl').textContent = `Всего ${allPct}% · ${fmtSize(Math.min(overall, total))} из ${fmtSize(total)}`;
+            if (committed && current === item.file.size) {
+              /* marked after uploadOne */
+            }
+          });
+          doneBytes += item.file.size;
+          $('progAll').value = total ? Math.round((doneBytes / total) * 100) : 100;
+          $('progAllLbl').textContent = `Всего ${$('progAll').value}% · ${fmtSize(doneBytes)} из ${fmtSize(total)}`;
+        } catch (err) {
+          errors.push(item.rel);
+          $('upErr').textContent = `Не удалось: ${item.rel} (${err.message})`;
+          $('upErr').classList.remove('hidden');
+        }
+        renderSelected();
+      }
+
+      uploading = false;
+      const ok = picked.filter((p) => p.status === 'ok').length;
+      if (!ok) {
+        $('btnUpload').disabled = false;
+        $('progWrap').classList.add('hidden');
+        if (!$('upErr').textContent) {
+          $('upErr').textContent = 'Ни один файл не загружен';
+          $('upErr').classList.remove('hidden');
+        }
+        return;
+      }
+
+      $('codeOut').textContent = session.code;
+      $('linkOut').textContent = session.link;
+      if (session.qrDataUrl) $('qrOut').src = session.qrDataUrl;
+      $('expiresOut').textContent = 'Действует до ' + fmtWhen(session.expiresAt) + ' (МСК)' +
+        (errors.length ? ` · загружено ${ok} из ${picked.length}` : ` · файлов: ${ok}`);
+      $('result').classList.remove('hidden');
+      $('upCard').classList.add('hidden');
     };
 
-    $('btnAgain').onclick = () => {
+    function resetUp() {
+      revokeAll();
       picked = [];
+      uploading = false;
       $('fileInput').value = '';
+      $('photoInput').value = '';
+      $('folderInput').value = '';
       renderSelected();
       $('result').classList.add('hidden');
-      $('drop').parentElement.classList.remove('hidden');
+      $('upCard').classList.remove('hidden');
+      $('progWrap').classList.add('hidden');
       $('btnUpload').disabled = true;
-    };
+      $('upErr').classList.add('hidden');
+      loadConfig();
+    }
+    $('btnAgain').onclick = resetUp;
 
     async function copyText(t) {
-      try {
-        await navigator.clipboard.writeText(t);
-        return true;
-      } catch {
-        return false;
-      }
+      try { await navigator.clipboard.writeText(t); return true; } catch { return false; }
     }
     $('btnCopyCode').onclick = async () => {
       const ok = await copyText($('codeOut').textContent.trim());
@@ -351,6 +642,27 @@
       $('btnCopyLink').textContent = ok ? 'Скопировано' : 'Не удалось';
       setTimeout(() => { $('btnCopyLink').textContent = 'Копировать ссылку'; }, 1500);
     };
+
+    function thumbEl(file, code, index) {
+      if (file.image) {
+        const img = document.createElement('img');
+        img.className = 'thumb';
+        img.alt = '';
+        img.loading = 'lazy';
+        img.src = `/api/thumb/${encodeURIComponent(code)}/${index}`;
+        img.onerror = () => {
+          const ic = document.createElement('div');
+          ic.className = 'thumb icon';
+          ic.textContent = extLabel(file.name);
+          img.replaceWith(ic);
+        };
+        return img;
+      }
+      const ic = document.createElement('div');
+      ic.className = 'thumb icon';
+      ic.textContent = extLabel(file.name);
+      return ic;
+    }
 
     async function lookup(code) {
       code = (code || '').trim().toUpperCase();
@@ -368,19 +680,29 @@
         $('downErr').classList.remove('hidden');
         return;
       }
-      $('downMeta').textContent = `Код ${data.code} · до ${fmtWhen(data.expiresAt)} (МСК)`;
+      const total = (data.files || []).reduce((s, f) => s + (f.size || 0), 0);
+      $('downMeta').textContent = `Код ${data.code} · ${data.files.length} файлов · ${fmtSize(total)} · до ${fmtWhen(data.expiresAt)} (МСК)`;
+      $('btnZip').href = `/api/zip/${encodeURIComponent(data.code)}`;
+      $('btnZip').classList.toggle('hidden', !data.files.length);
       const ul = $('downFiles');
       ul.innerHTML = '';
       data.files.forEach((f, i) => {
         const li = document.createElement('li');
+        li.appendChild(thumbEl(f, data.code, i));
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+        const name = document.createElement('span');
+        name.className = 'name';
         const a = document.createElement('a');
         a.href = `/api/download/${data.code}/${i}`;
         a.textContent = f.name;
-        a.style.color = 'var(--accent)';
-        const sz = document.createElement('span');
-        sz.textContent = fmtSize(f.size);
-        li.appendChild(a);
-        li.appendChild(sz);
+        name.appendChild(a);
+        const sub = document.createElement('span');
+        sub.className = 'subline';
+        sub.textContent = fmtSize(f.size);
+        meta.appendChild(name);
+        meta.appendChild(sub);
+        li.appendChild(meta);
         ul.appendChild(li);
       });
       $('downResult').classList.remove('hidden');
@@ -391,7 +713,6 @@
       if (e.key === 'Enter') lookup($('codeIn').value);
     });
 
-    // Deep link /d/CODE
     const m = location.pathname.match(/^\/d\/([A-Za-z0-9]{6})$/);
     if (m) {
       $('tabDown').click();
