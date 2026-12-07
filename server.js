@@ -17,7 +17,8 @@ const PORT = process.env.PORT || 3000;
 const MAX_BYTES = Number(process.env.MAX_BYTES || 1024 * 1024 * 1024); // 1 GB per drop
 const MAX_FILES = Number(process.env.MAX_FILES || 500);
 const MAX_TOTAL_DISK = Number(process.env.MAX_TOTAL_DISK || 2 * 1024 * 1024 * 1024); // 2 GB instance cap
-const MAX_CHUNK = Number(process.env.MAX_CHUNK || 8 * 1024 * 1024); // 8 MB
+const MAX_CHUNK = Number(process.env.MAX_CHUNK || 2 * 1024 * 1024); // 2 MB — safer on slow links vs ~100s proxy timeout
+const CHUNK_TIMEOUT_MS = Number(process.env.CHUNK_TIMEOUT_MS || 90 * 1000);
 const TTL_MS = Number(process.env.TTL_MS || 24 * 60 * 60 * 1000);
 const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
 const TMP_DIR = path.join(UPLOAD_DIR, 'tmp');
@@ -39,10 +40,25 @@ try {
 }
 
 /** @typedef {{ name:string, stored:string, size:number }} DropFile */
-/** @typedef {{ code:string, files:DropFile[], created:number, expires:number, pending:Record<string,{name:string,size:number,received:number,tmp:string}> }} Drop */
+/** @typedef {{ name:string, size:number, received:number, tmp:string }} Pending */
+/** @typedef {{ code:string, files:DropFile[], created:number, expires:number, pending:Record<string,Pending> }} Drop */
 
 /** @type {Record<string, Drop>} */
 let store = {};
+
+const writeLocks = new Map();
+
+function withLock(id, fn) {
+  const prev = writeLocks.get(id) || Promise.resolve();
+  let release;
+  const curr = new Promise((r) => { release = r; });
+  const tail = prev.then(() => curr);
+  writeLocks.set(id, tail);
+  return prev.then(() => fn()).finally(() => {
+    release();
+    if (writeLocks.get(id) === tail) writeLocks.delete(id);
+  });
+}
 
 function loadMeta() {
   try {
@@ -52,6 +68,14 @@ function loadMeta() {
       for (const entry of Object.values(store)) {
         if (!entry.pending) entry.pending = {};
         if (!Array.isArray(entry.files)) entry.files = [];
+        for (const [id, p] of Object.entries(entry.pending)) {
+          const tmpPath = path.join(TMP_DIR, p.tmp || '');
+          try {
+            p.received = fs.statSync(tmpPath).size;
+          } catch {
+            delete entry.pending[id];
+          }
+        }
       }
     }
   } catch {
@@ -68,6 +92,7 @@ function saveMeta() {
       files: entry.files,
       created: entry.created,
       expires: entry.expires,
+      pending: entry.pending || {},
     };
   }
   fs.writeFileSync(tmp, JSON.stringify(slim));
@@ -148,6 +173,7 @@ function publicLimits() {
     maxMb: Math.round(MAX_BYTES / (1024 * 1024)),
     maxFiles: MAX_FILES,
     maxChunk: MAX_CHUNK,
+    chunkTimeoutMs: CHUNK_TIMEOUT_MS,
     ttlHours: Math.round(TTL_MS / (60 * 60 * 1000)),
     ttlMs: TTL_MS,
   };
@@ -155,6 +181,7 @@ function publicLimits() {
 
 function sanitizeName(name) {
   let n = String(name || 'file').replace(/\\/g, '/');
+  try { n = decodeURIComponent(n); } catch {}
   n = n.split('/').filter((p) => p && p !== '.' && p !== '..').join('/');
   n = n.replace(/[\x00-\x1f]/g, '_');
   if (!n || n === 'meta.json') n = 'file';
@@ -212,12 +239,175 @@ function filePayload(entry) {
   }));
 }
 
+function pendingStatus(pending, uploadId) {
+  return {
+    uploadId,
+    received: pending.received,
+    size: pending.size,
+    complete: pending.received === pending.size && pending.size >= 0,
+    name: pending.name,
+  };
+}
+
+function HttpError(status, error, extra) {
+  const err = new Error(error);
+  err.status = status;
+  err.payload = { error, ...extra };
+  return err;
+}
+
+function syncPendingFromDisk(pending) {
+  const tmpPath = path.join(TMP_DIR, pending.tmp);
+  try {
+    pending.received = fs.statSync(tmpPath).size;
+  } catch {
+    pending.received = 0;
+  }
+  return tmpPath;
+}
+
+function finalizePending(entry, pending, uploadId) {
+  const tmpPath = path.join(TMP_DIR, pending.tmp);
+  const already = entry.files.find((f) => f.stored && pending.stored && f.stored === pending.stored);
+  if (already) {
+    return {
+      complete: true,
+      uploadId,
+      received: pending.size,
+      index: entry.files.indexOf(already),
+      name: already.name,
+      size: already.size,
+      totalFiles: entry.files.length,
+      totalBytes: dropBytes(entry),
+    };
+  }
+  const stored = `${Date.now()}-${nanoid(10)}`;
+  const dest = path.join(UPLOAD_DIR, stored);
+  fs.renameSync(tmpPath, dest);
+  const file = { name: pending.name, stored, size: pending.size };
+  entry.files.push(file);
+  delete entry.pending[uploadId];
+  saveMeta();
+  return {
+    complete: true,
+    uploadId,
+    received: pending.size,
+    index: entry.files.length - 1,
+    name: file.name,
+    size: file.size,
+    totalFiles: entry.files.length,
+    totalBytes: dropBytes(entry),
+  };
+}
+
+function preparePending(entry, { name, totalSize, offset, uploadId }) {
+  name = sanitizeName(name);
+  if (!Number.isFinite(totalSize) || totalSize < 0) {
+    throw HttpError(400, 'Не указан размер файла');
+  }
+  if (totalSize > MAX_BYTES) {
+    throw HttpError(400, `Файл слишком большой (лимит ${Math.round(MAX_BYTES / (1024 * 1024))} МБ)`);
+  }
+  if (!Number.isInteger(offset) || offset < 0) {
+    throw HttpError(400, 'Некорректный offset');
+  }
+  if (entry.files.length >= MAX_FILES) {
+    throw HttpError(400, `Слишком много файлов (лимит ${MAX_FILES})`);
+  }
+
+  uploadId = String(uploadId || '').replace(/[^A-Za-z0-9_-]/g, '');
+  let pending = uploadId ? entry.pending[uploadId] : null;
+  if (pending) syncPendingFromDisk(pending);
+
+  if (!pending) {
+    if (offset !== 0) {
+      throw HttpError(410, 'Сессия загрузки сброшена (сервер перезапустился). Начните заново', { restart: true });
+    }
+    if (dropBytes(entry) + totalSize > MAX_BYTES) {
+      throw HttpError(400, `Превышен лимит пакета ${Math.round(MAX_BYTES / (1024 * 1024))} МБ`);
+    }
+    if (usedBytes() + totalSize > MAX_TOTAL_DISK) {
+      throw HttpError(507, 'На сервере временно нет места, попробуйте позже');
+    }
+    uploadId = nanoid(16);
+    pending = { name, size: totalSize, received: 0, tmp: `${entry.code}-${uploadId}` };
+    entry.pending[uploadId] = pending;
+    saveMeta();
+  }
+
+  if (pending.size !== totalSize) {
+    throw HttpError(400, 'Размер файла не совпадает', { received: pending.received, uploadId });
+  }
+  pending.name = name;
+
+  if (offset < pending.received) {
+    return { pending, uploadId, skip: true };
+  }
+  if (offset > pending.received) {
+    throw HttpError(409, 'Неверный порядок частей файла', { received: pending.received, uploadId });
+  }
+  return { pending, uploadId, skip: false };
+}
+
+function chunkResponse(entry, pending, uploadId, completePayload) {
+  if (pending.received === pending.size) {
+    return completePayload || finalizePending(entry, pending, uploadId);
+  }
+  return {
+    complete: false,
+    uploadId,
+    received: pending.received,
+    name: pending.name,
+    size: pending.size,
+    totalFiles: entry.files.length,
+    totalBytes: dropBytes(entry),
+  };
+}
+
+function writeChunkToDisk(tmpPath, offset, stream) {
+  return new Promise((resolve, reject) => {
+    const ws = fs.createWriteStream(tmpPath, { flags: offset === 0 ? 'w' : 'a' });
+    let settled = false;
+    const done = (err, size) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(size);
+    };
+    ws.on('error', (err) => done(err));
+    stream.on('error', (err) => {
+      try { ws.destroy(); } catch {}
+      done(err);
+    });
+    stream.on('limit', () => {
+      try { stream.unpipe(ws); } catch {}
+      try { ws.destroy(); } catch {}
+      const err = HttpError(400, `Часть файла больше ${Math.round(MAX_CHUNK / (1024 * 1024))} МБ`);
+      done(err);
+      try { stream.resume(); } catch {}
+    });
+    ws.on('finish', () => {
+      try {
+        done(null, fs.statSync(tmpPath).size);
+      } catch (err) {
+        done(err);
+      }
+    });
+    stream.pipe(ws);
+    if (typeof stream.resume === 'function') stream.resume();
+  });
+}
+
 app.get('/health', (_req, res) => {
   res.json({ ok: true, ...publicLimits(), usedBytes: usedBytes() });
 });
 
 app.get('/api/config', (_req, res) => {
   res.json(publicLimits());
+});
+
+app.get('/api/ping', (_req, res) => {
+  res.json({ ok: true, ts: Date.now() });
 });
 
 app.post('/api/session', async (req, res) => {
@@ -235,9 +425,86 @@ app.post('/api/session', async (req, res) => {
   res.json({ code, link, qrDataUrl, expiresAt: store[code].expires, ...publicLimits() });
 });
 
+app.get('/api/status/:code/:uploadId', (req, res) => {
+  const entry = getEntry(req, res);
+  if (!entry) return;
+  const uploadId = String(req.params.uploadId || '').replace(/[^A-Za-z0-9_-]/g, '');
+  const pending = entry.pending[uploadId];
+  if (!pending) return res.status(404).json({ error: 'Загрузка не найдена', restart: true });
+  syncPendingFromDisk(pending);
+  res.json(pendingStatus(pending, uploadId));
+});
+
+async function handlePreparedWrite(entry, pending, uploadId, offset, stream, res) {
+  const lockId = `${entry.code}:${uploadId}`;
+  try {
+    const payload = await withLock(lockId, async () => {
+      // Re-check after waiting for lock (a retry may have finished the same chunk)
+      syncPendingFromDisk(pending);
+      if (offset < pending.received || offset > pending.received) {
+        try { if (stream && typeof stream.resume === 'function') stream.resume(); } catch {}
+        if (offset < pending.received) return chunkResponse(entry, pending, uploadId);
+        throw HttpError(409, 'Неверный порядок частей файла', { received: pending.received, uploadId });
+      }
+      const tmpPath = path.join(TMP_DIR, pending.tmp);
+      const received = await writeChunkToDisk(tmpPath, offset, stream);
+      pending.received = received;
+      if (received > pending.size) {
+        unlinkQuiet(tmpPath);
+        delete entry.pending[uploadId];
+        saveMeta();
+        throw HttpError(400, 'Получено больше данных, чем размер файла');
+      }
+      saveMeta();
+      console.log(`chunk code=${entry.code} id=${uploadId} received=${received}/${pending.size}`);
+      return chunkResponse(entry, pending, uploadId);
+    });
+    if (!res.headersSent) res.json(payload);
+  } catch (err) {
+    const status = err.status || 500;
+    const payload = err.payload || { error: err.message || 'Ошибка загрузки' };
+    console.error(`chunk fail code=${entry.code} id=${uploadId} offset=${offset}:`, payload.error);
+    if (!res.headersSent) res.status(status).json(payload);
+  }
+}
+
 app.post('/api/file/:code', (req, res) => {
   const entry = getEntry(req, res);
   if (!entry) return;
+
+  req.setTimeout(CHUNK_TIMEOUT_MS + 15_000);
+  res.setTimeout(CHUNK_TIMEOUT_MS + 15_000);
+
+  const ct = String(req.headers['content-type'] || '');
+  const isRaw = ct.includes('application/octet-stream') || req.get('x-file-size');
+
+  if (isRaw && !ct.includes('multipart/')) {
+    let name = req.get('x-file-name') || 'file';
+    try { name = decodeURIComponent(name); } catch {}
+    const totalSize = Number(req.get('x-file-size'));
+    const offset = Number(req.get('x-offset') || 0);
+    const uploadIdHdr = req.get('x-upload-id') || '';
+    let prepared;
+    try {
+      prepared = preparePending(entry, { name, totalSize, offset, uploadId: uploadIdHdr });
+    } catch (err) {
+      const status = err.status || 400;
+      return res.status(status).json(err.payload || { error: err.message });
+    }
+    if (prepared.skip) {
+      req.resume();
+      try { return res.json(chunkResponse(entry, prepared.pending, prepared.uploadId)); }
+      catch (err) {
+        const status = err.status || 500;
+        return res.status(status).json(err.payload || { error: err.message });
+      }
+    }
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > MAX_CHUNK + 64) {
+      return res.status(400).json({ error: `Часть файла больше ${Math.round(MAX_CHUNK / (1024 * 1024))} МБ` });
+    }
+    return handlePreparedWrite(entry, prepared.pending, prepared.uploadId, offset, req, res);
+  }
 
   let bb;
   try {
@@ -245,188 +512,90 @@ app.post('/api/file/:code', (req, res) => {
       headers: req.headers,
       limits: { files: 1, fileSize: MAX_CHUNK, fields: 20, fieldSize: 16 * 1024 },
     });
-  } catch (err) {
+  } catch {
     return res.status(400).json({ error: 'Некорректный запрос загрузки' });
   }
 
   const fields = {};
   let fileStream = null;
-  let fileTooLarge = false;
+  let started = false;
   let settled = false;
 
-  const fail = (status, error, cleanup) => {
+  const fail = (err) => {
     if (settled) return;
     settled = true;
-    try { if (cleanup) cleanup(); } catch {}
+    const status = err.status || 400;
+    const payload = err.payload || { error: err.message || 'Ошибка загрузки' };
     try { req.unpipe(bb); bb.destroy(); } catch {}
-    if (!res.headersSent) res.status(status).json({ error });
+    if (!res.headersSent) res.status(status).json(payload);
+  };
+
+  const startWrite = (stream, info) => {
+    if (started) return;
+    started = true;
+    let prepared;
+    try {
+      prepared = preparePending(entry, {
+        name: fields.name || info.filename || 'file',
+        totalSize: Number(fields.size),
+        offset: Number(fields.offset || 0),
+        uploadId: fields.uploadId || '',
+      });
+    } catch (err) {
+      try { stream.resume(); } catch {}
+      return fail(err);
+    }
+    const offset = Number(fields.offset || 0);
+    if (prepared.skip) {
+      try { stream.resume(); } catch {}
+      settled = true;
+      try { return res.json(chunkResponse(entry, prepared.pending, prepared.uploadId)); }
+      catch (err) { return fail(err); }
+    }
+    handlePreparedWrite(entry, prepared.pending, prepared.uploadId, offset, stream, res)
+      .then(() => { settled = true; })
+      .catch((err) => fail(err));
   };
 
   bb.on('field', (name, val) => { fields[name] = val; });
-
   bb.on('file', (_name, stream, info) => {
     fileStream = stream;
     stream.pause();
-    stream.on('limit', () => { fileTooLarge = true; stream.unpipe(); stream.resume(); });
-
-    const onFields = () => {
-      const name = sanitizeName(fields.name || info.filename || 'file');
-      const totalSize = Number(fields.size);
-      const offset = Number(fields.offset || 0);
-      let uploadId = String(fields.uploadId || '').replace(/[^A-Za-z0-9_-]/g, '');
-
-      if (!Number.isFinite(totalSize) || totalSize < 0) {
-        return fail(400, 'Не указан размер файла', () => stream.resume());
-      }
-      if (totalSize > MAX_BYTES) {
-        return fail(400, `Файл слишком большой (лимит ${Math.round(MAX_BYTES / (1024 * 1024))} МБ)`, () => stream.resume());
-      }
-      if (!Number.isInteger(offset) || offset < 0) {
-        return fail(400, 'Некорректный offset', () => stream.resume());
-      }
-
-      if (entry.files.length >= MAX_FILES) {
-        return fail(400, `Слишком много файлов (лимит ${MAX_FILES})`, () => stream.resume());
-      }
-
-      let pending = uploadId ? entry.pending[uploadId] : null;
-      if (!pending) {
-        if (offset !== 0) {
-          return fail(400, 'Сначала отправьте начало файла', () => stream.resume());
-        }
-        if (dropBytes(entry) + totalSize > MAX_BYTES) {
-          return fail(400, `Превышен лимит пакета ${Math.round(MAX_BYTES / (1024 * 1024))} МБ`, () => stream.resume());
-        }
-        if (usedBytes() + totalSize > MAX_TOTAL_DISK) {
-          return fail(507, 'На сервере временно нет места, попробуйте позже', () => stream.resume());
-        }
-        uploadId = nanoid(16);
-        pending = { name, size: totalSize, received: 0, tmp: `${entry.code}-${uploadId}` };
-        entry.pending[uploadId] = pending;
-      }
-
-      if (pending.size !== totalSize || sanitizeName(pending.name) !== name) {
-        if (pending.size !== totalSize) {
-          return fail(400, 'Размер файла не совпадает', () => stream.resume());
-        }
-      }
-      if (offset !== pending.received) {
-        return fail(409, 'Неверный порядок частей файла', () => stream.resume());
-      }
-
-      const tmpPath = path.join(TMP_DIR, pending.tmp);
-      const ws = fs.createWriteStream(tmpPath, { flags: offset === 0 ? 'w' : 'a' });
-      stream.pipe(ws);
-      stream.resume();
-
-      ws.on('error', () => fail(500, 'Ошибка записи на диск', () => { try { stream.unpipe(ws); } catch {} stream.resume(); }));
-      stream.on('error', () => fail(500, 'Ошибка загрузки', () => { try { ws.destroy(); } catch {} }));
-
-      ws.on('finish', () => {
-        if (settled) return;
-        if (fileTooLarge) {
-          return fail(400, `Часть файла больше ${Math.round(MAX_CHUNK / (1024 * 1024))} МБ`);
-        }
-        let received;
-        try {
-          received = fs.statSync(tmpPath).size;
-        } catch {
-          return fail(500, 'Ошибка записи на диск');
-        }
-        pending.received = received;
-        pending.name = name;
-
-        if (received > pending.size) {
-          unlinkQuiet(tmpPath);
-          delete entry.pending[uploadId];
-          return fail(400, 'Получено больше данных, чем размер файла');
-        }
-
-        if (received === pending.size) {
-          const stored = `${Date.now()}-${nanoid(10)}`;
-          const dest = path.join(UPLOAD_DIR, stored);
-          try {
-            fs.renameSync(tmpPath, dest);
-          } catch {
-            return fail(500, 'Ошибка сохранения файла');
-          }
-          delete entry.pending[uploadId];
-          entry.files.push({ name, stored, size: pending.size });
-          saveMeta();
-          settled = true;
-          return res.json({
-            complete: true,
-            uploadId,
-            received,
-            index: entry.files.length - 1,
-            name,
-            size: pending.size,
-            totalFiles: entry.files.length,
-            totalBytes: dropBytes(entry),
-          });
-        }
-
-        settled = true;
-        res.json({
-          complete: false,
-          uploadId,
-          received,
-          name,
-          size: pending.size,
-          totalFiles: entry.files.length,
-          totalBytes: dropBytes(entry),
-        });
-      });
-    };
-
-    // Fields may arrive after the file in some clients; wait a tick for busboy fields
-    // In typical FormData, fields are sent first if we append them first. Still, buffer until 'finish' of fields.
-    if (fields.size != null) onFields();
-    else bb.once('file-fields-ready', onFields);
+    if (fields.size != null) startWrite(stream, info);
+    else bb.once('file-fields-ready', () => startWrite(stream, info));
   });
-
-  bb.on('fieldsLimit', () => fail(400, 'Слишком много полей'));
-  bb.on('filesLimit', () => fail(400, 'В запросе допустим один файл'));
-  bb.on('error', () => fail(400, 'Ошибка разбора загрузки'));
-  bb.on('finish', () => {
-    if (!fileStream && fields.size != null && Number(fields.size) === 0) {
-      // empty file, no file part
-      const fake = { filename: fields.name || 'file' };
-      // reuse logic via a tiny empty write — handled below if no stream
-    }
-    if (!fileStream) {
-      // Allow 0-byte file without a file part
-      const name = sanitizeName(fields.name || 'file');
-      const totalSize = Number(fields.size);
-      const offset = Number(fields.offset || 0);
-      if (totalSize === 0 && offset === 0 && !settled) {
-        if (entry.files.length >= MAX_FILES) return fail(400, `Слишком много файлов (лимит ${MAX_FILES})`);
-        if (dropBytes(entry) > MAX_BYTES) return fail(400, 'Превышен лимит пакета');
-        const stored = `${Date.now()}-${nanoid(10)}`;
-        fs.writeFileSync(path.join(UPLOAD_DIR, stored), '');
-        entry.files.push({ name, stored, size: 0 });
-        saveMeta();
-        settled = true;
-        return res.json({
-          complete: true,
-          received: 0,
-          index: entry.files.length - 1,
-          name,
-          size: 0,
-          totalFiles: entry.files.length,
-          totalBytes: dropBytes(entry),
-        });
-      }
-      if (!settled) fail(400, 'Файл не получен');
-    }
-  });
-
-  // If fields finish before we start writing, signal the file handler
-  const maybeReady = () => {
+  bb.on('field', () => {
     if (fields.size != null) bb.emit('file-fields-ready');
-  };
-  bb.on('field', maybeReady);
-
+  });
+  bb.on('fieldsLimit', () => fail(HttpError(400, 'Слишком много полей')));
+  bb.on('filesLimit', () => fail(HttpError(400, 'В запросе допустим один файл')));
+  bb.on('error', () => fail(HttpError(400, 'Ошибка разбора загрузки')));
+  bb.on('finish', () => {
+    if (settled || started) return;
+    if (!fileStream) {
+      const totalSize = Number(fields.size);
+      const offset = Number(fields.offset || 0);
+      if (totalSize === 0 && offset === 0) {
+        try {
+          const prepared = preparePending(entry, {
+            name: fields.name || 'file',
+            totalSize: 0,
+            offset: 0,
+            uploadId: fields.uploadId || '',
+          });
+          const tmpPath = path.join(TMP_DIR, prepared.pending.tmp);
+          fs.writeFileSync(tmpPath, '');
+          prepared.pending.received = 0;
+          const payload = chunkResponse(entry, prepared.pending, prepared.uploadId);
+          settled = true;
+          return res.json(payload);
+        } catch (err) {
+          return fail(err);
+        }
+      }
+      fail(HttpError(400, 'Файл не получен'));
+    }
+  });
   req.pipe(bb);
 });
 
@@ -523,5 +692,5 @@ app.get('/d/:code', (_req, res) => {
 });
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`filedrop listening on ${PORT}, max=${MAX_BYTES} files=${MAX_FILES} ttl=${TTL_MS}`);
+  console.log(`filedrop listening on ${PORT}, max=${MAX_BYTES} files=${MAX_FILES} chunk=${MAX_CHUNK} ttl=${TTL_MS}`);
 });

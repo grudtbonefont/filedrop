@@ -265,7 +265,7 @@
 
   <script>
     const $ = (id) => document.getElementById(id);
-    let config = { maxMb: 1024, maxFiles: 500, maxChunk: 8 * 1024 * 1024, ttlHours: 24 };
+    let config = { maxMb: 1024, maxFiles: 500, maxChunk: 2 * 1024 * 1024, chunkTimeoutMs: 90000, ttlHours: 24 };
     let picked = [];
     let uploading = false;
 
@@ -455,72 +455,129 @@
       $('panelUp').classList.add('hidden');
     };
 
-    function xhrPost(url, formData, onProgress) {
+    function attachError(data, status, fallback) {
+      const err = new Error((data && data.error) || fallback);
+      err.status = status;
+      if (data) {
+        if (data.received != null) err.received = data.received;
+        if (data.uploadId) err.uploadId = data.uploadId;
+        if (data.restart) err.restart = true;
+      }
+      return err;
+    }
+
+    function xhrSend(url, { headers, body, onProgress, timeout }) {
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', url);
+        Object.entries(headers || {}).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+        xhr.timeout = timeout || config.chunkTimeoutMs || 90000;
         xhr.onload = () => {
           let data = {};
           try { data = JSON.parse(xhr.responseText); } catch {}
           if (xhr.status >= 400) {
-            const err = new Error(data.error || 'Ошибка загрузки');
-            err.status = xhr.status;
-            return reject(err);
+            return reject(attachError(data, xhr.status, xhr.status === 0 ? 'Сеть недоступна' : 'Ошибка загрузки'));
           }
           resolve(data);
         };
         xhr.onerror = () => reject(new Error('Сеть недоступна'));
         xhr.onabort = () => reject(new Error('Загрузка прервана'));
+        xhr.ontimeout = () => reject(new Error('Превышено время ожидания части файла'));
         if (xhr.upload && onProgress) xhr.upload.onprogress = onProgress;
-        xhr.send(formData);
+        xhr.send(body);
       });
     }
 
     async function sendChunk(code, file, rel, offset, size, uploadId, onProgress) {
-      const chunkSize = config.maxChunk || 8 * 1024 * 1024;
+      const chunkSize = config.maxChunk || 2 * 1024 * 1024;
       const blob = file.slice(offset, offset + chunkSize);
-      const fd = new FormData();
-      fd.append('name', rel);
-      fd.append('size', String(size));
-      fd.append('offset', String(offset));
-      if (uploadId) fd.append('uploadId', uploadId);
-      fd.append('chunk', blob, file.name || 'file');
-      return xhrPost('/api/file/' + encodeURIComponent(code), fd, onProgress);
+      const headers = {
+        'Content-Type': 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(rel),
+        'X-File-Size': String(size),
+        'X-Offset': String(offset),
+      };
+      if (uploadId) headers['X-Upload-Id'] = uploadId;
+      return xhrSend('/api/file/' + encodeURIComponent(code), {
+        headers,
+        body: blob,
+        onProgress,
+        timeout: config.chunkTimeoutMs || 90000,
+      });
     }
 
-    async function uploadOne(code, item, onByte) {
+    async function fetchStatus(code, uploadId) {
+      if (!uploadId) return null;
+      try {
+        const r = await fetch('/api/status/' + encodeURIComponent(code) + '/' + encodeURIComponent(uploadId));
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) return data.restart ? { restart: true } : null;
+        return data;
+      } catch {
+        return null;
+      }
+    }
+
+    async function uploadOne(code, item, onByte, onInfo) {
       const file = item.file;
       const size = file.size;
+      const chunkSize = config.maxChunk || 2 * 1024 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(size / chunkSize));
       let offset = 0;
       let uploadId = '';
-      let lastErr;
       item.status = 'run';
       renderSelected();
       while (offset < size || size === 0) {
         let attempt = 0;
+        const chunkNum = Math.floor(offset / chunkSize) + 1;
         while (true) {
           try {
+            if (onInfo) onInfo(`часть ${chunkNum} из ${totalChunks}` + (attempt ? ` · повтор ${attempt}` : ''));
             const start = offset;
             const data = await sendChunk(code, file, item.rel, offset, size, uploadId, (e) => {
               if (!e.lengthComputable) return;
               onByte(start + e.loaded, false);
             });
             uploadId = data.uploadId || uploadId;
+            if (typeof data.received !== 'number') throw new Error('Некорректный ответ сервера');
+            if (data.received < offset) throw new Error('Сервер вернул меньший offset');
             offset = data.received;
             onByte(offset, true);
             if (data.complete || size === 0) {
               item.status = 'ok';
               return;
             }
+            if (offset <= start && size > 0) throw new Error('Загрузка не продвинулась');
             break;
           } catch (err) {
-            lastErr = err;
             attempt++;
-            if (attempt >= 3) {
+            if (err.restart) {
+              item.status = 'err';
+              throw new Error('Сессия загрузки сброшена, попробуйте снова');
+            }
+            if (typeof err.received === 'number' && err.received > offset) {
+              uploadId = err.uploadId || uploadId;
+              offset = err.received;
+              onByte(offset, true);
+              break;
+            }
+            const st = await fetchStatus(code, uploadId);
+            if (st && st.restart) {
+              item.status = 'err';
+              throw new Error('Сессия загрузки сброшена, попробуйте снова');
+            }
+            if (st && typeof st.received === 'number' && st.received > offset) {
+              uploadId = st.uploadId || uploadId;
+              offset = st.received;
+              onByte(offset, true);
+              break;
+            }
+            if (onInfo) onInfo(`часть ${chunkNum} из ${totalChunks} · ошибка, повтор ${attempt}/8`);
+            if (attempt >= 8) {
               item.status = 'err';
               throw err;
             }
-            await new Promise((r) => setTimeout(r, 600 * attempt));
+            await new Promise((r) => setTimeout(r, Math.min(8000, 700 * attempt)));
           }
         }
         if (size === 0) break;
@@ -562,11 +619,14 @@
         return;
       }
 
+      const keepAlive = setInterval(() => { fetch('/api/ping').catch(() => {}); }, 3 * 60 * 1000);
       let doneBytes = 0;
       const errors = [];
+      try {
       for (let i = 0; i < picked.length; i++) {
         const item = picked[i];
-        $('progFileLbl').textContent = `Файл ${i + 1} из ${picked.length}: ${item.rel}`;
+        const label = () => `Файл ${i + 1} из ${picked.length}: ${item.rel}`;
+        $('progFileLbl').textContent = label();
         $('progFile').value = 0;
         try {
           await uploadOne(session.code, item, (current, committed) => {
@@ -579,6 +639,8 @@
             if (committed && current === item.file.size) {
               /* marked after uploadOne */
             }
+          }, (info) => {
+            $('progFileLbl').textContent = `${label()} · ${info}`;
           });
           doneBytes += item.file.size;
           $('progAll').value = total ? Math.round((doneBytes / total) * 100) : 100;
@@ -589,6 +651,9 @@
           $('upErr').classList.remove('hidden');
         }
         renderSelected();
+      }
+      } finally {
+        clearInterval(keepAlive);
       }
 
       uploading = false;
